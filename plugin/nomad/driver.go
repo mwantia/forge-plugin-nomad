@@ -12,7 +12,6 @@ import (
 	"github.com/hashicorp/go-hclog"
 	"github.com/hashicorp/nomad/api"
 	"github.com/mitchellh/mapstructure"
-	"github.com/mwantia/forge-sdk/pkg/errors"
 	"github.com/mwantia/forge-sdk/pkg/plugins"
 )
 
@@ -24,10 +23,13 @@ const (
 )
 
 type NomadDriver struct {
-	plugins.UnimplementedToolsPlugin
-	log    hclog.Logger
-	config *NomadConfig
-	client *api.Client
+	plugins.UnimplementedDriver
+
+	log          hclog.Logger
+	config       *NomadConfig
+	client       *api.Client
+	capabilities NomadCapabilitySet
+	enabled      []string
 }
 
 type NomadConfig struct {
@@ -61,15 +63,29 @@ func (d *NomadDriver) GetPluginInfo() plugins.PluginInfo {
 	}
 }
 
-func (d *NomadDriver) ProbePlugin(_ context.Context) (bool, error) {
+func (d *NomadDriver) GetPluginHealth(_ context.Context) (*plugins.PluginHealth, error) {
 	if d.client == nil {
-		return false, nil
+		return &plugins.PluginHealth{
+			Status:  plugins.StatusUnhealthy,
+			Code:    plugins.HealthCodeConfigInvalid,
+			Message: "nomad client not configured",
+		}, nil
 	}
+
 	_, err := d.client.Agent().Self()
 	if err != nil {
-		return false, nil
+		return &plugins.PluginHealth{
+			Status:  plugins.StatusUnhealthy,
+			Code:    plugins.HealthCodeConnectionRefused,
+			Message: fmt.Sprintf("nomad unreachable: %v", err),
+			Action:  "Ensure nomad is running and the address in the config is correct.",
+		}, nil
 	}
-	return true, nil
+	return &plugins.PluginHealth{
+		Status:  plugins.StatusHealthy,
+		Code:    plugins.HealthCodeOK,
+		Message: "nomad agent reachable",
+	}, nil
 }
 
 func (d *NomadDriver) GetCapabilities(_ context.Context) (*plugins.DriverCapabilities, error) {
@@ -100,7 +116,6 @@ func (d *NomadDriver) ConfigDriver(_ context.Context, config plugins.PluginConfi
 	nomadCfg.Address = cfg.Address
 	nomadCfg.SecretID = cfg.Token
 	nomadCfg.Region = cfg.Region
-	nomadCfg.Namespace = cfg.Namespace
 
 	if cfg.TLS != nil {
 		tlsCfg, err := buildTLSConfig(cfg.TLS)
@@ -123,11 +138,15 @@ func (d *NomadDriver) ConfigDriver(_ context.Context, config plugins.PluginConfi
 	}
 	d.client = client
 
-	d.log.Info("Nomad configured", "address", cfg.Address, "region", cfg.Region)
+	d.log.Info("Nomad configured", "address", cfg.Address, "region", cfg.Region, "namespace", cfg.Namespace)
 	return nil
 }
 
-func (d *NomadDriver) OpenDriver(_ context.Context) error {
+func (d *NomadDriver) OpenDriver(ctx context.Context) error {
+	d.capabilities = ProbeCapabilities(ctx, d.client, d.log)
+	d.enabled = BuildEnabledTools(d.capabilities)
+	d.log.Info("Nomad capabilities probed", "enabled", len(d.enabled), "capabilities", d.capabilities.Summary())
+
 	return nil
 }
 
@@ -135,24 +154,8 @@ func (d *NomadDriver) CloseDriver(_ context.Context) error {
 	return nil
 }
 
-func (d *NomadDriver) GetProviderPlugin(_ context.Context) (plugins.ProviderPlugin, error) {
-	return nil, errors.ErrPluginNotSupported
-}
-
-func (d *NomadDriver) GetMemoryPlugin(_ context.Context) (plugins.MemoryPlugin, error) {
-	return nil, errors.ErrPluginNotSupported
-}
-
-func (d *NomadDriver) GetChannelPlugin(_ context.Context) (plugins.ChannelPlugin, error) {
-	return nil, errors.ErrPluginNotSupported
-}
-
 func (d *NomadDriver) GetToolsPlugin(_ context.Context) (plugins.ToolsPlugin, error) {
-	return d, nil
-}
-
-func (d *NomadDriver) GetSandboxPlugin(_ context.Context) (plugins.SandboxPlugin, error) {
-	return nil, errors.ErrPluginNotSupported
+	return &NomadToolsPlugin{driver: d}, nil
 }
 
 func buildTLSConfig(cfg *TLSConfig) (*tls.Config, error) {
